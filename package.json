@@ -1,0 +1,43 @@
+{
+	"name": "myapp",
+	"version": "0.1.0",
+	"private": true,
+	"scripts": {
+		"build": "next build",
+		"db:generate": "drizzle-kit generate",
+		"db:push": "drizzle-kit push",
+		"db:studio": "drizzle-kit studio",
+		"dev": "next dev --port 3031",
+		"lint": "eslint",
+		"start": "next start --port 3031"
+	},
+	"dependencies": {
+		"@ai-sdk/anthropic": "^3.0.9",
+		"@ai-sdk/react": "^3.0.23",
+		"@cartridge/connector": "^0.13.9",
+		"@cartridge/controller": "^0.13.9",
+		"@e2b/code-interpreter": "^2.3.3",
+		"@starknet-react/chains": "^5.0.3",
+		"@starknet-react/core": "^5.0.3",
+		"ai": "^6.0.23",
+		"drizzle-orm": "^0.45.1",
+		"next": "16.1.1",
+		"pg": "^8.16.3",
+		"react": "19.2.3",
+		"react-dom": "19.2.3",
+		"starknet": "^9.2.1",
+		"zod": "^4.3.5"
+	},
+	"devDependencies": {
+		"@tailwindcss/postcss": "^4",
+		"@types/node": "^20",
+		"@types/pg": "^8.16.0",
+		"@types/react": "^19",
+		"@types/react-dom": "^19",
+		"drizzle-kit": "^0.31.8",
+		"eslint": "^9",
+		"eslint-config-next": "16.1.1",
+		"tailwindcss": "^4",
+		"typescript": "^5"
+	}
+}
