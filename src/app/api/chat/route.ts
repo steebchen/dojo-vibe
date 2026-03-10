@@ -122,7 +122,7 @@ export async function POST(request: NextRequest) {
 	// Get or create sandbox for this project
 	const sandbox = await getOrCreateSandbox(project.id);
 
-	// Define tools for E2B sandbox operations
+	// Define tools for sandbox operations
 	const sandboxTools = {
 		writeFile: tool({
 			description: "Write content to a file in the sandbox. Use this to create or update files.",

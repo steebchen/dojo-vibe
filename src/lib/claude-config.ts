@@ -1,8 +1,8 @@
-import type { Sandbox } from "@e2b/code-interpreter";
+import type { SandboxClient } from "@codesandbox/sdk";
 
 export const CLAUDE_MD_CONTENT = `# Project Context
 
-This is a Dojo onchain game with a Vite frontend, built in an E2B sandbox. The game core uses Dojo (ECS framework for provable games on Starknet using Cairo). The frontend uses Vite with TypeScript.
+This is a Dojo onchain game with a Vite frontend, built in a Together Code Sandbox. The game core uses Dojo (ECS framework for provable games on Starknet using Cairo). The frontend uses Vite with TypeScript.
 
 ## Working Directory
 All files should be created in /workspace
@@ -86,7 +86,7 @@ All files should be created in /workspace
  * This writes the CLAUDE.md file to the workspace to provide context to Claude Code.
  */
 export async function initializeSandboxWithClaudeConfig(
-	sandbox: Sandbox,
+	sandbox: SandboxClient,
 ): Promise<void> {
-	await sandbox.files.write("/workspace/CLAUDE.md", CLAUDE_MD_CONTENT);
+	await sandbox.fs.writeTextFile("CLAUDE.md", CLAUDE_MD_CONTENT);
 }
