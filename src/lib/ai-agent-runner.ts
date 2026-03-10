@@ -1,16 +1,14 @@
-import { Sandbox } from "@e2b/code-interpreter";
+import { CommandError, type SandboxClient } from "@codesandbox/sdk";
 import { streamText, tool, stepCountIs } from "ai";
 import { asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "./db";
 import { anthropic, DEFAULT_MODEL, DOJO_SYSTEM_PROMPT } from "./agent";
 import { initializeSandboxWithClaudeConfig } from "./claude-config";
-
-const E2B_API_KEY = process.env.E2B_API_KEY;
-const SANDBOX_TIMEOUT_MS = 60 * 60 * 1000;
+import { getCodeSandboxSdk } from "./codesandbox";
 
 // Cache active sandboxes by project ID
-const activeSandboxes = new Map<string, Sandbox>();
+const activeSandboxes = new Map<string, { id: string; session: SandboxClient }>();
 
 export interface AgentEvent {
 	type: "tool_start" | "tool_end" | "text" | "error" | "done";
@@ -29,8 +27,26 @@ interface ToolExecutionRecord {
 	file?: { path: string; content: string };
 }
 
+function toSandboxPath(path: string): string {
+	if (!path) {
+		return ".";
+	}
+
+	let normalized = path.replace(/\\/g, "/");
+	normalized = normalized.replace(/^\/project\/sandbox\/?/, "");
+	normalized = normalized.replace(/^\/workspace\/?/, "");
+	if (normalized.startsWith("/")) {
+		normalized = normalized.slice(1);
+	}
+	return normalized || ".";
+}
+
+function toWorkspaceCommand(command: string, workspacePath: string): string {
+	return command.replace(/\/workspace\b/g, workspacePath);
+}
+
 export class AIAgentRunner {
-	private sandbox: Sandbox | null = null;
+	private sandbox: SandboxClient | null = null;
 	private sessionId: string;
 	private projectId: string = "";
 	private eventSequence = 0;
@@ -164,7 +180,6 @@ export class AIAgentRunner {
 	private createSandboxTools(onEvent: EventCallback) {
 		const sandbox = this.sandbox!;
 		const projectId = this.projectId;
-		const self = this;
 
 		return {
 			writeFile: tool({
@@ -175,40 +190,32 @@ export class AIAgentRunner {
 				}),
 				execute: async ({ path, content }) => {
 					const toolId = crypto.randomUUID();
-					// Ensure path is within /workspace
-					const fullPath = path.startsWith("/workspace/")
-						? path
-						: path.startsWith("/")
-							? `/workspace${path}`
-							: `/workspace/${path}`;
+					const fullPath = toSandboxPath(path);
 
-					// Track tool execution
-					self.toolExecutions.push({
+					this.toolExecutions.push({
 						id: toolId,
 						toolName: "writeFile",
 						args: { path: fullPath },
 						status: "running",
 					});
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_start", data: { toolId, toolName: "writeFile", args: { path: fullPath } } },
 						onEvent,
 					);
 
-					await sandbox.files.write(fullPath, content);
+					await sandbox.fs.writeTextFile(fullPath, content);
 					const result = { success: true, path: fullPath };
 					const file = { path: fullPath, content };
 
-					// Update tool execution record
-					const toolRecord = self.toolExecutions.find((t) => t.id === toolId);
+					const toolRecord = this.toolExecutions.find((t) => t.id === toolId);
 					if (toolRecord) {
 						toolRecord.status = "completed";
 						toolRecord.result = result;
 						toolRecord.file = file;
 					}
 
-					// Emit file content so frontend can display it
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_end", data: { toolId, result, file } },
 						onEvent,
 					);
@@ -224,35 +231,30 @@ export class AIAgentRunner {
 				}),
 				execute: async ({ path }) => {
 					const toolId = crypto.randomUUID();
-					// Ensure path is within /workspace
-					const fullPath = path.startsWith("/workspace/")
-						? path
-						: path.startsWith("/")
-							? `/workspace${path}`
-							: `/workspace/${path}`;
+					const fullPath = toSandboxPath(path);
 
-					self.toolExecutions.push({
+					this.toolExecutions.push({
 						id: toolId,
 						toolName: "readFile",
 						args: { path: fullPath },
 						status: "running",
 					});
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_start", data: { toolId, toolName: "readFile", args: { path: fullPath } } },
 						onEvent,
 					);
 
-					const content = await sandbox.files.read(fullPath);
+					const content = await sandbox.fs.readTextFile(fullPath);
 					const result = { path: fullPath, content: content.slice(0, 200) + "..." };
 
-					const toolRecord = self.toolExecutions.find((t) => t.id === toolId);
+					const toolRecord = this.toolExecutions.find((t) => t.id === toolId);
 					if (toolRecord) {
 						toolRecord.status = "completed";
 						toolRecord.result = result;
 					}
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_end", data: { toolId, result } },
 						onEvent,
 					);
@@ -268,35 +270,30 @@ export class AIAgentRunner {
 				}),
 				execute: async ({ path }) => {
 					const toolId = crypto.randomUUID();
-					// Ensure path is within /workspace
-					const fullPath = path.startsWith("/workspace")
-						? path
-						: path.startsWith("/")
-							? `/workspace${path}`
-							: `/workspace/${path}`;
+					const fullPath = toSandboxPath(path);
 
-					self.toolExecutions.push({
+					this.toolExecutions.push({
 						id: toolId,
 						toolName: "listFiles",
 						args: { path: fullPath },
 						status: "running",
 					});
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_start", data: { toolId, toolName: "listFiles", args: { path: fullPath } } },
 						onEvent,
 					);
 
-					const entries = await sandbox.files.list(fullPath);
+					const entries = await sandbox.fs.readdir(fullPath);
 					const result = { files: entries.map((e) => e.name) };
 
-					const toolRecord = self.toolExecutions.find((t) => t.id === toolId);
+					const toolRecord = this.toolExecutions.find((t) => t.id === toolId);
 					if (toolRecord) {
 						toolRecord.status = "completed";
 						toolRecord.result = result;
 					}
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_end", data: { toolId, result } },
 						onEvent,
 					);
@@ -313,42 +310,57 @@ export class AIAgentRunner {
 				execute: async ({ command }) => {
 					const toolId = crypto.randomUUID();
 
-					self.toolExecutions.push({
+					this.toolExecutions.push({
 						id: toolId,
 						toolName: "runCommand",
 						args: { command },
 						status: "running",
 					});
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_start", data: { toolId, toolName: "runCommand", args: { command } } },
 						onEvent,
 					);
 
-					const cmdResult = await sandbox.commands.run(command, {
-						cwd: "/workspace",
-						user: "root",
-					});
+					const mappedCommand = toWorkspaceCommand(command, sandbox.workspacePath);
+					let stdout = "";
+					let stderr = "";
+					let exitCode = 0;
+
+					try {
+						stdout = await sandbox.commands.run(mappedCommand, {
+							cwd: sandbox.workspacePath,
+						});
+					} catch (error) {
+						if (error instanceof CommandError) {
+							stdout = error.output;
+							stderr = error.output;
+							exitCode = error.exitCode;
+						} else {
+							throw error;
+						}
+					}
+
 					const displayResult = {
-						exitCode: cmdResult.exitCode,
-						stdout: cmdResult.stdout.slice(0, 500),
+						exitCode,
+						stdout: stdout.slice(0, 500),
 					};
 
-					const toolRecord = self.toolExecutions.find((t) => t.id === toolId);
+					const toolRecord = this.toolExecutions.find((t) => t.id === toolId);
 					if (toolRecord) {
 						toolRecord.status = "completed";
 						toolRecord.result = displayResult;
 					}
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_end", data: { toolId, result: displayResult } },
 						onEvent,
 					);
 
 					return {
-						stdout: cmdResult.stdout,
-						stderr: cmdResult.stderr,
-						exitCode: cmdResult.exitCode,
+						stdout,
+						stderr,
+						exitCode,
 					};
 				},
 			}),
@@ -361,20 +373,25 @@ export class AIAgentRunner {
 				execute: async ({ port }) => {
 					const toolId = crypto.randomUUID();
 
-					self.toolExecutions.push({
+					this.toolExecutions.push({
 						id: toolId,
 						toolName: "getPreviewUrl",
 						args: { port },
 						status: "running",
 					});
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_start", data: { toolId, toolName: "getPreviewUrl", args: { port } } },
 						onEvent,
 					);
 
-					const host = sandbox.getHost(port);
-					const url = host.startsWith("http") ? host : `https://${host}`;
+					try {
+						await sandbox.ports.waitForPort(port, { timeoutMs: 20000 });
+					} catch {
+						// Ignore timeout and still return host URL.
+					}
+
+					const url = sandbox.hosts.getUrl(port);
 
 					// Save preview URL to project
 					await db
@@ -384,13 +401,13 @@ export class AIAgentRunner {
 
 					const result = { url };
 
-					const toolRecord = self.toolExecutions.find((t) => t.id === toolId);
+					const toolRecord = this.toolExecutions.find((t) => t.id === toolId);
 					if (toolRecord) {
 						toolRecord.status = "completed";
 						toolRecord.result = result;
 					}
 
-					await self.emitEvent(
+					await this.emitEvent(
 						{ type: "tool_end", data: { toolId, result } },
 						onEvent,
 					);
@@ -414,14 +431,14 @@ export class AIAgentRunner {
 		callback(event);
 	}
 
-	private async getOrCreateSandbox(projectId: string): Promise<Sandbox> {
-		// Check memory cache
+	private async getOrCreateSandbox(projectId: string): Promise<SandboxClient> {
+		const sdk = getCodeSandboxSdk();
+
 		const cached = activeSandboxes.get(projectId);
 		if (cached) {
-			return cached;
+			return cached.session;
 		}
 
-		// Check database for stored sandbox ID
 		const [project] = await db
 			.select()
 			.from(schema.project)
@@ -430,33 +447,27 @@ export class AIAgentRunner {
 
 		if (project?.sandboxId) {
 			try {
-				const sandbox = await Sandbox.connect(project.sandboxId, {
-					apiKey: E2B_API_KEY,
-				});
-				activeSandboxes.set(projectId, sandbox);
-				return sandbox;
+				const sandbox = await sdk.sandboxes.resume(project.sandboxId);
+				const session = await sandbox.connect();
+				activeSandboxes.set(projectId, { id: sandbox.id, session });
+				return session;
 			} catch (error) {
 				console.log("[AIAgentRunner] Failed to reconnect to sandbox:", error);
 			}
 		}
 
-		// Create new sandbox
-		const sandbox = await Sandbox.create("dojo-sandbox", {
-			apiKey: E2B_API_KEY,
-			timeoutMs: SANDBOX_TIMEOUT_MS,
-		});
+		const sandbox = await sdk.sandboxes.create();
+		const session = await sandbox.connect();
 
-		// Initialize with config
-		await initializeSandboxWithClaudeConfig(sandbox);
+		await initializeSandboxWithClaudeConfig(session);
 
-		// Save sandbox ID
 		await db
 			.update(schema.project)
-			.set({ sandboxId: sandbox.sandboxId })
+			.set({ sandboxId: sandbox.id })
 			.where(eq(schema.project.id, projectId));
 
-		activeSandboxes.set(projectId, sandbox);
-		return sandbox;
+		activeSandboxes.set(projectId, { id: sandbox.id, session });
+		return session;
 	}
 
 	abort(): void {

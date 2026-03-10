@@ -1,23 +1,42 @@
-import { Sandbox } from "@e2b/code-interpreter";
+import { CommandError, type SandboxClient } from "@codesandbox/sdk";
 import { eq } from "drizzle-orm";
+import { getCodeSandboxSdk } from "./codesandbox";
 import { db, schema } from "./db";
 
-const E2B_API_KEY = process.env.E2B_API_KEY;
-
 // Cache active sandboxes by project ID
-const activeSandboxes = new Map<string, Sandbox>();
+const activeSandboxes = new Map<string, { id: string; session: SandboxClient }>();
 
-// Sandbox timeout: 1 hour (in milliseconds)
-const SANDBOX_TIMEOUT_MS = 60 * 60 * 1000;
-
-export async function getOrCreateSandbox(projectId: string): Promise<Sandbox> {
-	// Check if we have an active sandbox in memory
-	const cached = activeSandboxes.get(projectId);
-	if (cached) {
-		return cached;
+function toSandboxPath(path: string): string {
+	if (!path) {
+		return ".";
 	}
 
-	// Check if project has a sandbox ID stored
+	let normalized = path.replace(/\\/g, "/");
+	normalized = normalized.replace(/^\/project\/sandbox\/?/, "");
+	normalized = normalized.replace(/^\/workspace\/?/, "");
+	if (normalized.startsWith("/")) {
+		normalized = normalized.slice(1);
+	}
+	return normalized || ".";
+}
+
+function toWorkspaceCommand(command: string, workspacePath: string): string {
+	return command.replace(/\/workspace\b/g, workspacePath);
+}
+
+async function connectSandbox(sandboxId: string): Promise<{ id: string; session: SandboxClient }> {
+	const sdk = getCodeSandboxSdk();
+	const sandbox = await sdk.sandboxes.resume(sandboxId);
+	const session = await sandbox.connect();
+	return { id: sandbox.id, session };
+}
+
+export async function getOrCreateSandbox(projectId: string): Promise<SandboxClient> {
+	const cached = activeSandboxes.get(projectId);
+	if (cached) {
+		return cached.session;
+	}
+
 	const [project] = await db
 		.select()
 		.from(schema.project)
@@ -25,114 +44,124 @@ export async function getOrCreateSandbox(projectId: string): Promise<Sandbox> {
 		.limit(1);
 
 	if (project?.sandboxId) {
-		// Try to reconnect to existing sandbox
 		try {
-			const sandbox = await Sandbox.connect(project.sandboxId, {
-				apiKey: E2B_API_KEY,
-			});
-			activeSandboxes.set(projectId, sandbox);
-			return sandbox;
+			const connected = await connectSandbox(project.sandboxId);
+			activeSandboxes.set(projectId, connected);
+			return connected.session;
 		} catch (error) {
-			// Sandbox no longer exists, create a new one
 			console.log("Failed to reconnect to sandbox, creating new one:", error);
 		}
 	}
 
-	// Create a new sandbox with longer timeout
-	const sandbox = await Sandbox.create("dojo-sandbox", {
-		apiKey: E2B_API_KEY,
-		timeoutMs: SANDBOX_TIMEOUT_MS,
-	});
+	const sdk = getCodeSandboxSdk();
+	const sandbox = await sdk.sandboxes.create();
+	const session = await sandbox.connect();
 
-	// Save sandbox ID to project
 	await db
 		.update(schema.project)
-		.set({ sandboxId: sandbox.sandboxId })
+		.set({ sandboxId: sandbox.id })
 		.where(eq(schema.project.id, projectId));
 
-	activeSandboxes.set(projectId, sandbox);
-
-	return sandbox;
+	activeSandboxes.set(projectId, { id: sandbox.id, session });
+	return session;
 }
 
-export async function getSandbox(projectId: string): Promise<Sandbox | null> {
-	// Check memory cache first
+export async function getSandbox(projectId: string): Promise<SandboxClient | null> {
 	const cached = activeSandboxes.get(projectId);
 	if (cached) {
-		return cached;
+		return cached.session;
 	}
 
-	// Try to reconnect using stored sandbox ID
 	const [project] = await db
 		.select()
 		.from(schema.project)
 		.where(eq(schema.project.id, projectId))
 		.limit(1);
 
-	if (project?.sandboxId) {
-		try {
-			const sandbox = await Sandbox.connect(project.sandboxId, {
-				apiKey: E2B_API_KEY,
-			});
-			activeSandboxes.set(projectId, sandbox);
-			return sandbox;
-		} catch {
-			// Sandbox no longer exists
-			return null;
-		}
+	if (!project?.sandboxId) {
+		return null;
 	}
 
-	return null;
+	try {
+		const connected = await connectSandbox(project.sandboxId);
+		activeSandboxes.set(projectId, connected);
+		return connected.session;
+	} catch {
+		return null;
+	}
 }
 
 export async function destroySandbox(projectId: string): Promise<void> {
+	const sdk = getCodeSandboxSdk();
 	const sandbox = activeSandboxes.get(projectId);
-	if (sandbox) {
-		await sandbox.kill();
-		activeSandboxes.delete(projectId);
+	if (!sandbox) {
+		return;
 	}
+
+	await sdk.sandboxes.hibernate(sandbox.id);
+	activeSandboxes.delete(projectId);
 }
 
 export async function writeFile(
-	sandbox: Sandbox,
+	sandbox: SandboxClient,
 	path: string,
 	content: string,
 ): Promise<{ success: boolean }> {
-	await sandbox.files.write(path, content);
+	await sandbox.fs.writeTextFile(toSandboxPath(path), content);
 	return { success: true };
 }
 
 export async function readFile(
-	sandbox: Sandbox,
+	sandbox: SandboxClient,
 	path: string,
 ): Promise<{ content: string }> {
-	const content = await sandbox.files.read(path);
+	const content = await sandbox.fs.readTextFile(toSandboxPath(path));
 	return { content };
 }
 
 export async function listFiles(
-	sandbox: Sandbox,
+	sandbox: SandboxClient,
 	path: string,
 ): Promise<{ files: string[] }> {
-	const entries = await sandbox.files.list(path);
+	const entries = await sandbox.fs.readdir(toSandboxPath(path));
 	const files = entries.map((e) => e.name);
 	return { files };
 }
 
 export async function runCommand(
-	sandbox: Sandbox,
+	sandbox: SandboxClient,
 	command: string,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-	const result = await sandbox.commands.run(command, { user: "root" });
-	return {
-		stdout: result.stdout,
-		stderr: result.stderr,
-		exitCode: result.exitCode,
-	};
+	const mappedCommand = toWorkspaceCommand(command, sandbox.workspacePath);
+
+	try {
+		const stdout = await sandbox.commands.run(mappedCommand, {
+			cwd: sandbox.workspacePath,
+		});
+		return {
+			stdout,
+			stderr: "",
+			exitCode: 0,
+		};
+	} catch (error) {
+		if (error instanceof CommandError) {
+			return {
+				stdout: error.output,
+				stderr: error.output,
+				exitCode: error.exitCode,
+			};
+		}
+		throw error;
+	}
 }
 
-export async function getPreviewUrl(sandbox: Sandbox, port: number = 5173): Promise<string> {
-	const host = sandbox.getHost(port);
-	// E2B returns just the hostname, we need to add the protocol
-	return host.startsWith("http") ? host : `https://${host}`;
+export async function getPreviewUrl(sandbox: SandboxClient, port: number = 5173): Promise<string> {
+	try {
+		await sandbox.ports.waitForPort(port, { timeoutMs: 20000 });
+	} catch {
+		// Ignore timeout and still return host URL.
+	}
+	return sandbox.hosts.getUrl(port);
 }
+
+export type SandboxSession = SandboxClient;

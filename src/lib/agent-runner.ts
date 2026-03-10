@@ -1,17 +1,11 @@
-import { Sandbox } from "@e2b/code-interpreter";
+import { CommandError, type SandboxClient } from "@codesandbox/sdk";
 import { eq } from "drizzle-orm";
+import { getCodeSandboxSdk } from "./codesandbox";
 import { db, schema } from "./db";
 import { initializeSandboxWithClaudeConfig } from "./claude-config";
 
-const E2B_API_KEY = process.env.E2B_API_KEY;
-
-const DOJO_SANDBOX_TEMPLATE = process.env.E2B_DOJO_TEMPLATE || "dojo-sandbox";
-
-// Sandbox timeout: 1 hour (in milliseconds)
-const SANDBOX_TIMEOUT_MS = 60 * 60 * 1000;
-
 // Cache active sandboxes by project ID
-const activeSandboxes = new Map<string, Sandbox>();
+const activeSandboxes = new Map<string, { id: string; session: SandboxClient }>();
 
 export interface AgentEvent {
 	type: "tool_start" | "tool_end" | "text" | "error" | "done";
@@ -21,7 +15,7 @@ export interface AgentEvent {
 export type EventCallback = (event: AgentEvent) => void;
 
 export class AgentRunner {
-	private sandbox: Sandbox | null = null;
+	private sandbox: SandboxClient | null = null;
 	private sessionId: string;
 	private eventSequence = 0;
 	private isAborted = false;
@@ -49,31 +43,44 @@ export class AgentRunner {
 		const command = this.buildClaudeCommand(prompt, continueSession);
 
 		let outputBuffer = "";
+		let exitCode = 0;
+		let stderr: string | null = null;
 
 		try {
-			// Run Claude Code with streaming
-			const result = await this.sandbox.commands.run(command, {
-				envs: {
+			const cmd = await this.sandbox.commands.runBackground(command, {
+				env: {
 					ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY!,
 				},
-				cwd: "/workspace",
-				user: "root",
-				onStdout: async (data) => {
-					if (this.isAborted) return;
+				cwd: this.sandbox.workspacePath,
+			});
 
-					outputBuffer += data;
-					// Parse and emit events from stream-json output
-					const events = this.parseStreamEvents(outputBuffer);
+			cmd.onOutput((data) => {
+				if (this.isAborted) {
+					return;
+				}
+
+				outputBuffer += data;
+				const events = this.parseStreamEvents(outputBuffer);
+
+				void (async () => {
 					for (const event of events.parsed) {
 						await this.emitEvent(event, onEvent);
 					}
-					outputBuffer = events.remaining;
-				},
-				onStderr: async (data) => {
-					// Log stderr but don't treat as fatal
-					console.error("[Claude Code stderr]:", data);
-				},
+				})();
+
+				outputBuffer = events.remaining;
 			});
+
+			try {
+				await cmd.waitUntilComplete();
+			} catch (error) {
+				if (error instanceof CommandError) {
+					exitCode = error.exitCode;
+					stderr = error.output;
+				} else {
+					throw error;
+				}
+			}
 
 			if (this.isAborted) {
 				await db
@@ -86,7 +93,6 @@ export class AgentRunner {
 				return;
 			}
 
-			// Process any remaining output
 			if (outputBuffer.trim()) {
 				const events = this.parseStreamEvents(outputBuffer + "\n");
 				for (const event of events.parsed) {
@@ -94,17 +100,16 @@ export class AgentRunner {
 				}
 			}
 
-			// Mark session complete
 			await db
 				.update(schema.agentSession)
 				.set({
-					status: result.exitCode === 0 ? "completed" : "failed",
+					status: exitCode === 0 ? "completed" : "failed",
 					completedAt: new Date(),
-					error: result.exitCode !== 0 ? result.stderr : null,
+					error: exitCode !== 0 ? stderr : null,
 				})
 				.where(eq(schema.agentSession.id, this.sessionId));
 
-			await this.emitEvent({ type: "done", data: { exitCode: result.exitCode } }, onEvent);
+			await this.emitEvent({ type: "done", data: { exitCode } }, onEvent);
 		} catch (error) {
 			if (this.isAborted) return;
 
@@ -257,14 +262,14 @@ export class AgentRunner {
 		callback(event);
 	}
 
-	private async getOrCreateSandbox(projectId: string): Promise<Sandbox> {
-		// Check if we have an active sandbox in memory
+	private async getOrCreateSandbox(projectId: string): Promise<SandboxClient> {
+		const sdk = getCodeSandboxSdk();
+
 		const cached = activeSandboxes.get(projectId);
 		if (cached) {
-			return cached;
+			return cached.session;
 		}
 
-		// Check if project has a sandbox ID stored
 		const [project] = await db
 			.select()
 			.from(schema.project)
@@ -272,37 +277,29 @@ export class AgentRunner {
 			.limit(1);
 
 		if (project?.sandboxId) {
-			// Try to reconnect to existing sandbox
 			try {
-				const sandbox = await Sandbox.connect(project.sandboxId, {
-					apiKey: E2B_API_KEY,
-				});
-				activeSandboxes.set(projectId, sandbox);
-				return sandbox;
+				const sandbox = await sdk.sandboxes.resume(project.sandboxId);
+				const session = await sandbox.connect();
+				activeSandboxes.set(projectId, { id: sandbox.id, session });
+				return session;
 			} catch (error) {
-				// Sandbox no longer exists, create a new one
 				console.log("[AgentRunner] Failed to reconnect to sandbox, creating new one:", error);
 			}
 		}
 
-		// Create a new sandbox using the Dojo template
-		const sandbox = await Sandbox.create(DOJO_SANDBOX_TEMPLATE, {
-			apiKey: E2B_API_KEY,
-			timeoutMs: SANDBOX_TIMEOUT_MS,
-		});
+		const sandbox = await sdk.sandboxes.create();
+		const session = await sandbox.connect();
 
-		// Initialize sandbox with Claude Code config
-		await initializeSandboxWithClaudeConfig(sandbox);
+		await initializeSandboxWithClaudeConfig(session);
 
-		// Save sandbox ID to project
 		await db
 			.update(schema.project)
-			.set({ sandboxId: sandbox.sandboxId })
+			.set({ sandboxId: sandbox.id })
 			.where(eq(schema.project.id, projectId));
 
-		activeSandboxes.set(projectId, sandbox);
+		activeSandboxes.set(projectId, { id: sandbox.id, session });
 
-		return sandbox;
+		return session;
 	}
 
 	abort(): void {

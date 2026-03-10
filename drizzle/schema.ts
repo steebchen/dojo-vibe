@@ -105,7 +105,7 @@ export const project = pgTable(
 			.references(() => user.id, { onDelete: "cascade" }),
 		conversationId: text().references(() => conversation.id),
 		name: text().notNull(),
-		sandboxId: text(), // E2B sandbox reference
+		sandboxId: text(), // Together Code Sandbox / CodeSandbox SDK reference
 		status: text().notNull().default("creating"), // creating | ready | building | deployed
 		previewUrl: text(), // URL to preview the app
 		createdAt: timestamp().notNull().defaultNow(),
